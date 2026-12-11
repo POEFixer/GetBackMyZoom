@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.9
+
+- "Reveal the whole map" works on Path of Exile 2 1.0: the game changed the code just before the place the plugin edits, so the plugin no longer found it. The other three features needed no change.
+
 ## 1.1.8
 
 - Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.

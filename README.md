@@ -1,6 +1,6 @@
 # Get Back My Zoom
 
-Current version: 1.1.8
+Current version: 1.1.9
 
 Requires POE2Fixer 364 or newer.
 
