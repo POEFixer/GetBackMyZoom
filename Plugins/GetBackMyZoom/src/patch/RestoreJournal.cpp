@@ -57,7 +57,9 @@ std::string Journal::ToJson() const {
 
 std::optional<Journal> Journal::FromJson(const std::string& text) {
     const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
-    if (j.is_discarded() || !j.is_object() || j.value("version", 0) != 1) return std::nullopt;
+    if (j.is_discarded() || !j.is_object()) return std::nullopt;
+    const auto version = j.find("version");   // of any type in a damaged file: value() would throw on a text
+    if (version == j.end() || *version != 1) return std::nullopt;
     Journal out;
     const auto num = [&](const char* key, auto& dst) {
         const auto it = j.find(key);

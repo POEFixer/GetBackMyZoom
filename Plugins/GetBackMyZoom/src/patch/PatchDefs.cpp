@@ -5,9 +5,6 @@
 namespace Gbmz {
 
 const std::array<PatchDef, kPatchCount>& Definitions() {
-    // Signatures and patch bytes as shipped by the original plugin (1.1.0);
-    // RevealMap's field displacements are wildcards since 1.1.5, the vtable
-    // slot of its call since 1.1.9.
     static const std::array<PatchDef, kPatchCount> defs = {{
         {
             "InfiniteZoom", Key("feature_infinite_zoom"), Key("feature_infinite_zoom_tip"),
@@ -24,14 +21,10 @@ const std::array<PatchDef, kPatchCount>& Definitions() {
         {
             "RevealMap", Key("feature_reveal_map"), Key("feature_reveal_map_tip"),
             // call [rax+slot] | mov word [r15+d],0000 | mov byte [r15+d+2],..
-            // The field displacements are wildcards: the game moved both
-            // fields by 8 (d 0x58 -> 0x60), which the original exact
-            // pattern never found again. The vtable slot of the call is a
-            // wildcard too: PoE2 1.0 gave the called object one more virtual
-            // before it (the slot moved by one) and left the two stores
-            // byte-identical. The patch still writes only the word's 0x0000
-            // immediate (same 7-byte instruction on every build); the scan's
-            // exactly-once rule keeps a second site from ever being written.
+            // Both field displacements (d) and the vtable slot are wildcards:
+            // game patches moved each of them and left the instructions alone.
+            // Only the word's 0x0000 immediate is written, and the exactly-once
+            // rule of the scan keeps a second site from ever being written.
             "FF 50 ?? 66 41 C7 47 ?? 00 00 41 C6 47 ??",
             8, {0x90, 0x90}, PatchKind::Code,
         },
@@ -75,7 +68,7 @@ std::optional<Pattern> PatchedPattern(const PatchDef& def) {
         pattern->bytes[target + i] = def.patch[i];
         pattern->fixed[target + i] = 1;
     }
-    // Recompute the anchor over the new fixed mask.
+    // Parsed again for the anchor, which follows from the fixed mask.
     return Pattern::Parse([&] {
         std::string text;
         for (size_t i = 0; i < pattern->size(); ++i) {

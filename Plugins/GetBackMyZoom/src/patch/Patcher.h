@@ -1,17 +1,19 @@
-// The patcher: one worker thread that owns the game-process handle, scans the
-// game code once per game process, and keeps the game in the state the player
-// asked for. The render thread only posts requests and reads a status copy, so
-// nothing slow (process open, a ~50 MB code scan, writes) runs on a frame.
+// The patcher: one worker thread owns the game-process handle, scans the game code
+// once per game process and keeps the game in the state the player asked for. The
+// render thread only posts requests and reads a status copy, so nothing slow (process
+// open, a ~50 MB code scan, writes) runs on a frame.
 //
 // Safety rules it enforces:
 //   * a change is written only through a pattern that matched exactly once;
-//   * the bytes are compared with the scanned original right before writing and
-//     read back after; anything unexpected stops that change (no fighting);
-//   * the original bytes are saved to disk before the first write, so a crash
-//     is undone by the next session (RestoreJournal);
-//   * everything is undone when the plugin is disabled or unloaded, when the
-//     game is detached, or before the game process changes; a game that exited
-//     needs nothing undone.
+//   * the bytes are compared with the scanned original right before writing and read
+//     back after; anything unexpected stops that change (no fighting);
+//   * the original bytes are on disk before the first write, so the next session
+//     undoes what a crash left (RestoreJournal);
+//   * a change that could not be undone is never forgotten: it keeps its original
+//     bytes, also across a new scan, is tried again at every occasion and is reported
+//     when the plugin is disabled;
+//   * everything is undone when the plugin is disabled or unloaded, the game is
+//     detached or POEFixer attaches to another game process.
 #pragma once
 
 #include "GameProcess.h"
@@ -62,7 +64,6 @@ struct PatchStatus {
     std::string originalHex;
     bool        hasGameValue = false;
     float       gameValue = 0.f;    // Value patches: the game's own constant
-    float       appliedValue = 0.f;
     LocText     detail;             // last error / explanation
 };
 
@@ -94,7 +95,8 @@ public:
     void Start(const std::filesystem::path& journalFile);
     // Undoes every change still in place, then joins the worker.
     void Stop();
-    bool Running() const { return m_thread.joinable(); }
+    // After Stop: how many changes could not be undone and are still in the game.
+    size_t LeftInGame() const { return m_leftInGame; }
 
     void Request(const PatcherRequest& request);   // cheap; wakes the worker on change
     void Rescan();                                  // undo everything, scan again, re-apply
@@ -109,13 +111,20 @@ private:
         int        matches = 0;
         uintptr_t  target = 0;
         std::vector<uint8_t> original;
-        std::vector<uint8_t> written;
+        std::vector<uint8_t> written;  // what we wrote; empty: unknown (from the undo record)
         bool       active = false;
         bool       latched = false;    // a failure stops retries until the wish changes
         bool       lastWant = false;
         float      gameValue = 0.f;
         float      applied = 0.f;
         LocText    detail;
+
+        bool Ours(const std::vector<uint8_t>& current) const { return written.empty() || current == written; }
+    };
+    // A change of an earlier session that is still in the game.
+    struct Leftover {
+        JournalEntry entry;
+        LocText      why;
     };
 
     static void ThreadEntry(Patcher* self);
@@ -128,6 +137,10 @@ private:
     bool OpenSession(const PatcherRequest& req);
     void CloseSession(bool processGone);
     void RecoverFromJournal();
+    std::vector<Leftover> UndoRecord(const GameProcess& proc, const Journal& record);
+    Journal UndoElsewhere(Journal record);
+    void UndoLeftBehind();
+    void Adopt(const Leftover& left);
     void Scan();
     void ScanOne(size_t index, const std::vector<ScanRegion>& regions);
     void Reconcile(const PatcherRequest& req);
@@ -137,6 +150,7 @@ private:
     bool Undo(size_t index, bool force);
     void Fail(size_t index, LocText why);
     bool SaveJournal();
+    void KeepWritten(size_t index, const std::vector<uint8_t>& bytes);
     void JournalPut(size_t index, const std::vector<uint8_t>& patched);
     void JournalDrop(size_t index);
 
@@ -147,7 +161,8 @@ private:
     // Worker-only state.
     GameProcess m_proc;
     std::array<Runtime, kPatchCount> m_rt{};
-    Journal     m_journal;
+    Journal     m_journal;             // every change that is in the game now
+    std::vector<Journal> m_leftBehind; // changes still in a game the session is no longer connected to
     bool        m_scanned = false;
     std::chrono::steady_clock::time_point m_nextOpen{};
     LocText      m_lastOpenError;       // last logged open refusal (logged once per pid + text)
@@ -159,6 +174,7 @@ private:
     // Shared with the render thread.
     std::filesystem::path   m_journalFile;
     std::thread             m_thread;
+    size_t                  m_leftInGame = 0;   // set by Stop, once the worker is gone
     mutable std::mutex      m_mutex;          // m_request, m_dirty, m_rescan, m_stop
     std::condition_variable m_cv;
     PatcherRequest          m_request;

@@ -7,8 +7,7 @@ namespace Gbmz {
 
 namespace {
 
-// Everything patching needs and nothing more: read/write the image, change page
-// protection for the write, tell whether the process is still running.
+// SYNCHRONIZE is for IsAlive; writing and VirtualProtectEx need VM_OPERATION.
 constexpr DWORD kAccess = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
                           PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 
@@ -17,7 +16,7 @@ constexpr uint32_t kMaxSectionBytes = 512u << 20;    // refuse absurd headers
 constexpr size_t   kMaxTotalBytes = size_t{1} << 30;
 constexpr WORD     kMaxSections = 96;
 
-// A sentence naming a Windows error code: `key`'s text has the placeholder {code}.
+// `key`'s text has the placeholder {code}.
 LocText Win32Message(const char* key, DWORD code) {
     return LocText(key, {{"code", std::to_string(code)}});
 }
@@ -105,7 +104,6 @@ bool GameProcess::ReadLayout(LocText& error) {
     }
     for (const auto& h : headers) {
         ImageSection s;
-        std::memcpy(s.name, h.Name, 8);
         s.rva = h.VirtualAddress;
         s.size = h.Misc.VirtualSize ? h.Misc.VirtualSize : h.SizeOfRawData;
         s.characteristics = h.Characteristics;
@@ -143,7 +141,7 @@ bool GameProcess::ReadExecutableSections(std::vector<ScanRegion>& out, const std
                           uint8_t{1});
                 continue;
             }
-            // A chunk with an unreadable page: retry page by page, keep zeros where it fails.
+            // A chunk with an unreadable page: page by page, zeros where it fails.
             for (size_t p = off; p < off + len; p += ScanRegion::kPageSize) {
                 const size_t plen = std::min(ScanRegion::kPageSize, off + len - p);
                 if (Read(region.base + p, region.data.data() + p, plen))
@@ -162,7 +160,6 @@ bool GameProcess::Write(uintptr_t addr, const void* data, size_t size, bool code
         error = Key("write_nothing");
         return false;
     }
-    // Only inside the game image, and only in a section of the expected kind.
     const ImageSection* section = m_layout.SectionOf(addr, size);
     if (!section || section->Executable() != code) {
         error = Key("write_wrong_place");
@@ -190,6 +187,27 @@ bool GameProcess::Write(uintptr_t addr, const void* data, size_t size, bool code
         return false;
     }
     return true;
+}
+
+WriteOutcome JudgeWrite(const std::vector<uint8_t>& found, const std::vector<uint8_t>& before,
+                        const std::vector<uint8_t>& bytes) {
+    if (found.empty() || before.size() != found.size() || bytes.size() != found.size()) return WriteOutcome::Unknown;
+    if (found == before) return WriteOutcome::Nothing;
+    if (found == bytes) return WriteOutcome::Done;
+    for (size_t i = 0; i < found.size(); ++i)
+        if (found[i] != before[i] && found[i] != bytes[i]) return WriteOutcome::Foreign;
+    return WriteOutcome::Partly;
+}
+
+WriteOutcome GameProcess::Replace(uintptr_t addr, const std::vector<uint8_t>& before, const std::vector<uint8_t>& bytes,
+                                  bool code, std::vector<uint8_t>& found, LocText& error) const {
+    if (Write(addr, bytes.data(), bytes.size(), code, error)) {
+        found = bytes;
+        return WriteOutcome::Done;
+    }
+    found.assign(before.size(), 0);
+    if (!Read(addr, found.data(), found.size())) found.clear();
+    return JudgeWrite(found, before, bytes);
 }
 
 } // namespace Gbmz

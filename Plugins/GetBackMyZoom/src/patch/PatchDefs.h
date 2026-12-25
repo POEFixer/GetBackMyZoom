@@ -1,6 +1,5 @@
-// The game changes this plugin can make, described as data: where to find the
-// code (a byte pattern), what to write, and how to check the bytes before and
-// after. Pure code: covered by tests/.
+// The game changes this plugin can make, described as data: where to find the code (a
+// byte pattern) and what to write.
 #pragma once
 
 #include "LocText.h"
@@ -35,21 +34,18 @@ struct PatchDef {
 inline constexpr size_t kPatchCount = 4;
 enum PatchIndex : size_t { kInfiniteZoom = 0, kNoAtlasFog = 1, kRevealMap = 2, kLightRadius = 3 };
 
-// The definitions, in display order. Parsed patterns are validated by
-// ValidateDefinition (tests run it over every entry).
+// Indexed by PatchIndex. The tests run ValidateDefinition over every entry.
 const std::array<PatchDef, kPatchCount>& Definitions();
 
-// Static consistency of one definition: the pattern parses, a Code patch stays
-// inside the pattern and has as many bytes as it overwrites, a Value patch's
-// instruction fits. Returns an empty string when fine, else the reason.
+// Static consistency of one definition. Returns an empty string when fine, else the
+// reason.
 const char* ValidateDefinition(const PatchDef& def);
 
 // The pattern with the patch bytes put in place: how the code looks once this
 // plugin (or a copy of it) has already changed it. Code patches only.
 std::optional<Pattern> PatchedPattern(const PatchDef& def);
 
-// RIP-relative resolution: the absolute address the instruction at `instrAddr`
-// reads, given its disp32. No memory access.
+// The absolute address the RIP-relative instruction at `instrAddr` reads.
 inline uintptr_t ResolveRipTarget(uintptr_t instrAddr, int instrLen, int32_t disp) {
     return instrAddr + static_cast<uintptr_t>(instrLen) + static_cast<uintptr_t>(static_cast<intptr_t>(disp));
 }

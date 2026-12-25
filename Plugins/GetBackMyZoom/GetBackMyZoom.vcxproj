@@ -108,6 +108,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\Settings.h" />
+    <ClInclude Include="src\common\FileUtil.h" />
     <ClInclude Include="src\patch\GameProcess.h" />
     <ClInclude Include="src\patch\PatchDefs.h" />
     <ClInclude Include="src\patch\Patcher.h" />

@@ -13,8 +13,8 @@
     <Filter Include="src\patch">
       <UniqueIdentifier>{CF73FA75-41EB-5BA5-9A1A-91545CBA1A56}</UniqueIdentifier>
     </Filter>
-    <Filter Include="src\ui">
-      <UniqueIdentifier>{78D8BD26-DD1B-5E05-8643-81507A15BF5B}</UniqueIdentifier>
+    <Filter Include="src\common">
+      <UniqueIdentifier>{99439509-0468-42FD-9B4B-3138577051D2}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
@@ -55,6 +55,9 @@
   <ItemGroup>
     <ClInclude Include="src\Settings.h">
       <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\common\FileUtil.h">
+      <Filter>src\common</Filter>
     </ClInclude>
     <ClInclude Include="src\patch\GameProcess.h">
       <Filter>src\patch</Filter>

@@ -47,7 +47,6 @@ std::optional<Pattern> Pattern::Parse(std::string_view text) {
     }
     if (out.bytes.empty()) return std::nullopt;
 
-    // Longest run of fixed bytes becomes the search anchor.
     size_t runStart = 0, runLen = 0;
     for (size_t k = 0; k <= out.fixed.size(); ++k) {
         if (k < out.fixed.size() && out.fixed[k]) {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0
+
+- A change that could not be undone in the game is never forgotten: it stays undoable, also after "Scan again", and the plugin says so.
+- A settings file that cannot be read is kept instead of being replaced with everything off.
+
 ## 1.1.9
 
 - "Reveal the whole map" works on Path of Exile 2 1.0: the game changed the code just before the place the plugin edits, so the plugin no longer found it. The other three features needed no change.

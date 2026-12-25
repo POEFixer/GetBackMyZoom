@@ -1,7 +1,6 @@
 // A text the patcher's worker hands on: a key of lang/en.json and its {name}
-// arguments. The drawing thread words it in the program language
-// (GetBackMyZoom.cpp); the log lines and the copied report word it in English
-// (English(), over the English compiled in). STL only: the patcher and the
+// arguments. The drawing thread words it in the program language (GetBackMyZoom.cpp),
+// the log and the copied report in English (English()). STL only: the patcher and the
 // tests never include PluginSDK.h.
 #pragma once
 
@@ -63,9 +62,9 @@ inline std::string FillPlaceholders(const char* text, const LocText::Args& args)
     return out;
 }
 
-// The English text of `t` (lang/en.json, compiled in), for log lines and the
-// copied report; the key itself when the table has none. Defined beside the
-// generated English table (GetBackMyZoom.cpp). Any thread.
+// The English text of `t`, or the key itself when the table has none. Any thread.
+// Defined in GetBackMyZoom.cpp, beside the generated English table; the tests define
+// their own.
 std::string English(const LocText& t);
 
 } // namespace Gbmz

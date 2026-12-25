@@ -1,6 +1,5 @@
-// Byte patterns with wildcards and a match counter that reports how many places
-// a pattern occurs, so a caller can refuse to touch anything that is not unique.
-// Pure code (no Win32, no game access): covered by tests/.
+// Byte patterns with wildcards, and a match counter so that a caller can refuse to
+// touch anything that is not unique. No Win32 and no game access.
 #pragma once
 
 #include <cstddef>
@@ -50,7 +49,6 @@ struct MatchResult {
 MatchResult FindMatches(const Pattern& pattern, const std::vector<ScanRegion>& regions,
                         int maxCount = 2);
 
-// Formats bytes as "F3 0F 5D 0D".
 std::string ToHex(const uint8_t* data, size_t size);
 
 } // namespace Gbmz

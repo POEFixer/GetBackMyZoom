@@ -52,16 +52,15 @@ const char* SessionStateLabel(SessionState state) {
     return "?";
 }
 
-// ---------------------------------------------------------------------------
-// Lifetime
-// ---------------------------------------------------------------------------
-
 void Patcher::Start(const std::filesystem::path& journalFile) {
     if (m_thread.joinable()) return;
     m_journalFile = journalFile;
     m_stop.store(false);
     m_failed.store(false);
     m_rt = {};
+    m_journal = {};
+    m_leftBehind.clear();
+    m_leftInGame = 0;
     m_scanned = false;
     m_nextOpen = {};
     m_lastOpenError.Clear();
@@ -86,14 +85,12 @@ void Patcher::Stop() {
         m_stop.store(true);
     }
     m_cv.notify_all();
-    m_thread.join();
-    // The worker undoes its changes on the way out; if it died first, do it here
-    // (the thread is gone, so the session is ours alone).
-    if (m_proc.IsOpen()) {
-        SehRun(&Patcher::FinishEntry, this);
-        m_proc.Close();
-    }
-    SetSession(SessionState::Stopped, Key("message_disabled"));
+    m_thread.join();   // the worker undoes its changes on the way out, whatever ended it
+    m_leftInGame = m_journal.entries.size();
+    for (const Journal& record : m_leftBehind) m_leftInGame += record.entries.size();
+    SetSession(SessionState::Stopped,
+               m_leftInGame == 0 ? LocText(Key("message_disabled"))
+                                 : LocText(Key("message_disabled_left"), {{"count", std::to_string(m_leftInGame)}}));
 }
 
 void Patcher::Request(const PatcherRequest& request) {
@@ -127,9 +124,8 @@ std::vector<std::string> Patcher::DrainLog() {
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Thread entry: SEH outside, C++ exceptions inside, restore on every way out
-// ---------------------------------------------------------------------------
+// The thread's body: SEH outside, C++ exceptions inside, and the changes are undone on
+// every way out.
 
 bool Patcher::SehRun(void (*fn)(Patcher*), Patcher* self) {
     __try {
@@ -155,6 +151,7 @@ void Patcher::LoopEntry(Patcher* self) {
 void Patcher::FinishEntry(Patcher* self) {
     try {
         self->RestoreAll();
+        self->UndoLeftBehind();
     } catch (...) {
     }
 }
@@ -185,10 +182,6 @@ void Patcher::Loop() {
         Tick(req, rescan);
     }
 }
-
-// ---------------------------------------------------------------------------
-// One reconciliation step
-// ---------------------------------------------------------------------------
 
 void Patcher::Tick(const PatcherRequest& req, bool rescan) {
     const auto now = Clock::now();
@@ -235,8 +228,7 @@ bool Patcher::OpenSession(const PatcherRequest& req) {
     LocText error;
     if (!m_proc.Open(req.pid, req.imageBase, error)) {
         SetSession(SessionState::OpenFailed, error);
-        // Retried every few seconds: log a refusal once per game process and
-        // text, not on every attempt (the status line keeps showing it).
+        // Retried every few seconds: logged once per game process and text.
         if (req.pid != m_lastOpenErrorPid || error != m_lastOpenError) {
             Log(English(error));
             m_lastOpenError = error;
@@ -265,9 +257,11 @@ bool Patcher::OpenSession(const PatcherRequest& req) {
 
 void Patcher::CloseSession(bool processGone) {
     if (processGone) Journal::Remove(m_journalFile);
+    else if (!m_journal.entries.empty()) m_leftBehind.push_back(std::move(m_journal));   // the file keeps it too
     m_proc.Close();
     m_scanned = false;
     m_rt = {};
+    m_journal = {};
     m_nextOpen = {};
     {
         std::lock_guard<std::mutex> lock(m_statusMutex);
@@ -277,42 +271,130 @@ void Patcher::CloseSession(bool processGone) {
     SetSession(SessionState::NotAttached, Key("message_waiting"));
 }
 
-// A record left by a session that could not undo its changes.
+// Undoes the changes of sessions that could not: the record on disk and those this
+// worker left behind.
 void Patcher::RecoverFromJournal() {
-    const auto old = Journal::Load(m_journalFile);
-    if (!old) return;
+    std::vector<Journal> records;
+    records.swap(m_leftBehind);
+    const auto known = [&](const Journal& j) {
+        return std::any_of(records.begin(), records.end(), [&](const Journal& r) {
+            return r.SameProcess(j.pid, j.imageBase, j.timeDateStamp, j.sizeOfImage);
+        });
+    };
+    if (auto old = Journal::Load(m_journalFile); old && !known(*old)) records.push_back(std::move(*old));
+    if (records.empty()) return;
     const ImageLayout& L = m_proc.Layout();
-    if (!old->SameProcess(m_proc.Pid(), L.base, L.timeDateStamp, L.sizeOfImage)) {
-        // Another (now gone or no longer patched) game process: nothing to do here.
-        Journal::Remove(m_journalFile);
-        return;
-    }
-    for (const auto& e : old->entries) {
-        const uintptr_t addr = L.base + e.rva;
-        std::vector<uint8_t> current(e.original.size());
-        if (!m_proc.Read(addr, current.data(), current.size())) continue;
-        if (current == e.original) continue;
-        if (!e.patched.empty() && current != e.patched) {
-            Log("Left " + e.id + " alone: the bytes are not the ones this plugin wrote.");
+    for (Journal& record : records) {
+        if (record.SameProcess(m_proc.Pid(), L.base, L.timeDateStamp, L.sizeOfImage)) {
+            m_journal.entries = record.entries;   // ours to undo from here on, whatever happens below
+            const std::vector<Leftover> left = UndoRecord(m_proc, record);
+            m_journal.entries.clear();
+            for (const Leftover& l : left) {
+                m_journal.entries.push_back(l.entry);
+                Adopt(l);
+            }
             continue;
         }
-        const ImageSection* sec = L.SectionOf(addr, current.size());
-        LocText error;
-        if (sec && m_proc.Write(addr, e.original.data(), e.original.size(), sec->Executable(), error))
-            Log("Undid " + e.id + " left over from an earlier session.");
-        else
-            Log("Could not undo " + e.id + " from an earlier session: " + English(error));
+        record = UndoElsewhere(std::move(record));
+        if (!record.entries.empty()) m_leftBehind.push_back(std::move(record));
     }
-    Journal::Remove(m_journalFile);
+    SaveJournal();   // the file holds one process, this one; it goes when nothing is left here
 }
 
-// ---------------------------------------------------------------------------
-// Scan
-// ---------------------------------------------------------------------------
+// The record of a game process this session is not connected to. It may still run
+// with our changes in it (a second client, a detached game), so they are undone
+// there; a process that is gone, or whose number another program has by now, needs
+// nothing. Returns the record with what is still changed.
+Journal Patcher::UndoElsewhere(Journal record) {
+    std::vector<Leftover> left;
+    GameProcess game;
+    LocText error;
+    if (game.Open(record.pid, static_cast<uintptr_t>(record.imageBase), error)) {
+        const ImageLayout& L = game.Layout();
+        if (record.SameProcess(game.Pid(), L.base, L.timeDateStamp, L.sizeOfImage)) {
+            Log("Game process " + std::to_string(record.pid) + " still runs with changes of this plugin.");
+            left = UndoRecord(game, record);
+            if (!left.empty())
+                Log(std::to_string(left.size()) + " change(s) stay in game process " + std::to_string(record.pid) +
+                    " until it is restarted.");
+        }
+    }
+    record.entries.clear();
+    for (Leftover& l : left) record.entries.push_back(std::move(l.entry));
+    return record;
+}
+
+// The last occasion for what closed sessions left behind. The file keeps what is
+// still changed then, unless it holds this session's own record.
+void Patcher::UndoLeftBehind() {
+    if (m_leftBehind.empty()) return;
+    std::vector<Journal> records;
+    records.swap(m_leftBehind);
+    for (Journal& record : records) {
+        record = UndoElsewhere(std::move(record));
+        if (!record.entries.empty()) m_leftBehind.push_back(std::move(record));
+    }
+    if (!m_journal.entries.empty()) return;
+    if (m_leftBehind.empty()) Journal::Remove(m_journalFile);
+    else m_leftBehind.back().Save(m_journalFile);
+}
+
+// Puts the original bytes of `record` back in `proc`; returns what is still changed.
+std::vector<Patcher::Leftover> Patcher::UndoRecord(const GameProcess& proc, const Journal& record) {
+    std::vector<Leftover> left;
+    const ImageLayout& L = proc.Layout();
+    for (JournalEntry e : record.entries) {
+        const uintptr_t addr = L.base + e.rva;
+        LocText error = Key("detail_memory_unreadable");
+        std::vector<uint8_t> current(e.original.size());
+        if (proc.Read(addr, current.data(), current.size())) {
+            if (current == e.original) continue;
+            if (!e.patched.empty() && current != e.patched) {
+                Log("Left " + e.id + " alone: the bytes are not the ones this plugin wrote.");
+                left.push_back({std::move(e), Key("detail_changed_by_other")});
+                continue;
+            }
+            const ImageSection* sec = L.SectionOf(addr, current.size());
+            std::vector<uint8_t> found;
+            const WriteOutcome outcome =
+                proc.Replace(addr, current, e.original, sec && sec->Executable(), found, error);
+            if (outcome == WriteOutcome::Done) {
+                Log("Undid " + e.id + " left over from an earlier session.");
+                continue;
+            }
+            if (outcome == WriteOutcome::Partly && !e.patched.empty()) e.patched = found;
+        }
+        Log("Could not undo " + e.id + " from an earlier session: " + English(error));
+        left.push_back({std::move(e), std::move(error)});
+    }
+    return left;
+}
+
+// Takes a change of an earlier session over as this session's own: its original
+// bytes are known, so the feature's box, a new scan and Stop can still undo it.
+void Patcher::Adopt(const Leftover& left) {
+    for (size_t i = 0; i < kPatchCount; ++i) {
+        Runtime& rt = m_rt[i];
+        if (left.entry.id != Definitions()[i].id || rt.active) continue;
+        rt.active = true;
+        rt.target = m_proc.Layout().base + left.entry.rva;
+        rt.original = left.entry.original;
+        rt.written = left.entry.patched;
+        if (Definitions()[i].kind == PatchKind::Value && rt.original.size() == sizeof(rt.gameValue))
+            std::memcpy(&rt.gameValue, rt.original.data(), sizeof(rt.gameValue));
+        rt.state = PatchState::Failed;
+        rt.latched = true;
+        rt.detail = left.why;
+        return;
+    }
+}
 
 void Patcher::Scan() {
     m_scanned = false;
     for (auto& rt : m_rt) {
+        // A change that could not be undone keeps what it knows: the scan would take
+        // the changed bytes for the game's own, and the original would be lost.
+        if (rt.active) continue;
         const bool want = rt.lastWant;
         rt = {};
         rt.lastWant = want;
@@ -325,12 +407,13 @@ void Patcher::Scan() {
         Log("Scan failed: no readable code.");
         return;
     }
-    for (size_t i = 0; i < kPatchCount && !m_stop.load(); ++i) ScanOne(i, regions);
+    for (size_t i = 0; i < kPatchCount && !m_stop.load(); ++i)
+        if (!m_rt[i].active) ScanOne(i, regions);
     m_scanned = true;
     m_nextVerify = Clock::now() + kVerifyEvery;
 
     int found = 0;
-    for (const auto& rt : m_rt) found += rt.state == PatchState::Off ? 1 : 0;
+    for (const auto& rt : m_rt) found += rt.active || rt.state == PatchState::Off ? 1 : 0;
     SetSession(SessionState::Ready, found == static_cast<int>(kPatchCount) ? Key("message_all_found")
                                                                            : Key("message_some_missing"));
     Log("Scan done: " + std::to_string(found) + " of " + std::to_string(kPatchCount) + " features found.");
@@ -343,8 +426,8 @@ void Patcher::ScanOne(size_t i, const std::vector<ScanRegion>& regions) {
     const char* invalid = ValidateDefinition(def);
     if (!pattern || invalid[0] != '\0') {
         rt.state = PatchState::Invalid;
-        // The reason is the definition check's own words (a developer's, never shown unless a
-        // definition is broken; the tests check every one).
+        // The reason stays English: only a broken definition shows it, and the tests check
+        // every one.
         rt.detail = LocText(Key("detail_definition_invalid"), {{"reason", invalid}});
         return;
     }
@@ -389,7 +472,7 @@ void Patcher::ScanOne(size_t i, const std::vector<ScanRegion>& regions) {
         return;
     }
 
-    // Value: follow the RIP-relative operand to the constant.
+    // Value: `target` is the constant the instruction reads, not the instruction.
     const size_t dispAt = at + static_cast<size_t>(def.ripDispOffset);
     if (!region.RangeReadable(dispAt, 4)) {
         rt.state = PatchState::Invalid;
@@ -420,10 +503,6 @@ void Patcher::ScanOne(size_t i, const std::vector<ScanRegion>& regions) {
     rt.gameValue = value;
     rt.state = PatchState::Off;
 }
-
-// ---------------------------------------------------------------------------
-// Apply / undo
-// ---------------------------------------------------------------------------
 
 void Patcher::Reconcile(const PatcherRequest& req) {
     bool changed = false;
@@ -474,8 +553,7 @@ bool Patcher::Apply(size_t i, const std::vector<uint8_t>& bytes) {
         Fail(i, Key("detail_memory_unreadable"));
         return false;
     }
-    const std::vector<uint8_t>& expected = rt.active ? rt.written : rt.original;
-    if (current != expected) {
+    if (rt.active ? !rt.Ours(current) : current != rt.original) {
         Fail(i, Key("detail_changed_since_scan"));
         return false;
     }
@@ -488,8 +566,16 @@ bool Patcher::Apply(size_t i, const std::vector<uint8_t>& bytes) {
         }
     }
     LocText error;
-    if (!m_proc.Write(rt.target, bytes.data(), bytes.size(), def.kind == PatchKind::Code, error)) {
-        if (!rt.active) {
+    std::vector<uint8_t> found;
+    const WriteOutcome outcome =
+        m_proc.Replace(rt.target, current, bytes, def.kind == PatchKind::Code, found, error);
+    if (outcome != WriteOutcome::Done) {
+        // Our bytes are, or may be, in the game: the change stays ours to undo.
+        if (outcome == WriteOutcome::Partly) {
+            KeepWritten(i, found);
+        } else if (outcome == WriteOutcome::Unknown) {
+            KeepWritten(i, def.kind == PatchKind::Code ? bytes : std::vector<uint8_t>{});
+        } else if (!rt.active) {
             JournalDrop(i);
             SaveJournal();
         }
@@ -516,12 +602,16 @@ bool Patcher::Undo(size_t i, bool force) {
         return false;
     }
     if (current != rt.original) {
-        if (current != rt.written) {
+        if (!rt.Ours(current)) {
             Fail(i, Key("detail_changed_by_other"));
             return false;
         }
         LocText error;
-        if (!m_proc.Write(rt.target, rt.original.data(), rt.original.size(), def.kind == PatchKind::Code, error)) {
+        std::vector<uint8_t> found;
+        const WriteOutcome outcome =
+            m_proc.Replace(rt.target, current, rt.original, def.kind == PatchKind::Code, found, error);
+        if (outcome != WriteOutcome::Done) {
+            if (outcome == WriteOutcome::Partly) KeepWritten(i, found);   // the next try knows them for ours
             Fail(i, error);
             return false;
         }
@@ -541,7 +631,7 @@ void Patcher::Verify() {
     for (size_t i = 0; i < kPatchCount; ++i) {
         Runtime& rt = m_rt[i];
         if (!rt.active || rt.latched) continue;
-        std::vector<uint8_t> current(rt.written.size());
+        std::vector<uint8_t> current(rt.original.size());
         if (!m_proc.Read(rt.target, current.data(), current.size()) || current == rt.written) continue;
         if (current == rt.original) {
             rt.active = false;
@@ -552,8 +642,10 @@ void Patcher::Verify() {
             JournalDrop(i);
             SaveJournal();
             Log(std::string(Definitions()[i].id) + " was undone by the game.");
-        } else {
+        } else if (!rt.Ours(current)) {
             Fail(i, Key("detail_changed_by_other"));
+        } else {
+            continue;
         }
         changed = true;
     }
@@ -561,9 +653,13 @@ void Patcher::Verify() {
 }
 
 void Patcher::RestoreAll() {
-    if (!m_proc.IsOpen() || !m_proc.IsAlive()) return;
-    for (size_t i = 0; i < kPatchCount; ++i)
-        if (m_rt[i].active) Undo(i, true);
+    if (!m_proc.IsOpen()) return;
+    if (m_proc.IsAlive()) {
+        for (size_t i = 0; i < kPatchCount; ++i)
+            if (m_rt[i].active) Undo(i, true);
+    }
+    // A game that has exited, also just now, needs nothing undone.
+    if (!m_proc.IsAlive()) m_journal.entries.clear();
     if (m_journal.entries.empty()) Journal::Remove(m_journalFile);
     Publish();
 }
@@ -577,6 +673,16 @@ void Patcher::Fail(size_t i, LocText why) {
 }
 
 bool Patcher::SaveJournal() { return m_journal.Save(m_journalFile); }
+
+// A write or an undo left these bytes of ours in the game: remembered here and in the
+// record, so a later undo does not take them for somebody else's.
+void Patcher::KeepWritten(size_t i, const std::vector<uint8_t>& bytes) {
+    Runtime& rt = m_rt[i];
+    rt.active = true;
+    rt.written = bytes;
+    JournalPut(i, Definitions()[i].kind == PatchKind::Code ? bytes : std::vector<uint8_t>{});
+    SaveJournal();
+}
 
 void Patcher::JournalPut(size_t i, const std::vector<uint8_t>& patched) {
     JournalDrop(i);
@@ -593,10 +699,6 @@ void Patcher::JournalDrop(size_t i) {
     auto& v = m_journal.entries;
     v.erase(std::remove_if(v.begin(), v.end(), [&](const JournalEntry& e) { return e.id == id; }), v.end());
 }
-
-// ---------------------------------------------------------------------------
-// Status
-// ---------------------------------------------------------------------------
 
 void Patcher::SetSession(SessionState state, LocText message) {
     m_session = state;
@@ -619,7 +721,6 @@ void Patcher::Publish() {
             s.originalHex = rt.original.empty() ? std::string() : ToHex(rt.original.data(), rt.original.size());
             s.hasGameValue = Definitions()[i].kind == PatchKind::Value && rt.original.size() == 4;
             s.gameValue = rt.gameValue;
-            s.appliedValue = rt.applied;
             s.detail = rt.detail;
         }
     }

@@ -1,20 +1,13 @@
 #include "Settings.h"
 
-#include "../../../POEFixer/core/FileIO.h"
-
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <cmath>
-#include <fstream>
-#include <iterator>
-#include <system_error>
 
 namespace GetBackMyZoomConfig {
 
-void Settings::FromJson(const std::string& text) {
-    const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return;
+bool Settings::FromJson(const std::string& text) {
+    const nlohmann::json j = PfIo::ParseJson(text);
+    if (!j.is_object()) return false;
 
     if (const auto it = j.find("light_radius"); it != j.end() && it->is_number()) {
         const float v = it->get<float>();
@@ -27,9 +20,11 @@ void Settings::FromJson(const std::string& text) {
             if (e != it->end() && e->is_boolean()) want[i] = e->get<bool>();
         }
     }
-    // Original plugin: "enabled": false meant every change reverted.
+    // The original plugin's master switch: "enabled": false meant every change undone.
+    // Here the host's Enabled box does that job, so the key is read and never written.
     if (const auto it = j.find("enabled"); it != j.end() && it->is_boolean() && !it->get<bool>())
         want.fill(false);
+    return true;
 }
 
 std::string Settings::ToJson() const {
@@ -40,30 +35,25 @@ std::string Settings::ToJson() const {
     const auto& defs = Gbmz::Definitions();
     for (size_t i = 0; i < defs.size(); ++i) a[defs[i].id] = want[i];
     j["active"] = std::move(a);
-    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+    return PfIo::DumpJson(j);
 }
 
-void Settings::Load(const std::filesystem::path& pluginDir) {
-    try {
-        const auto path = FilePath(pluginDir);
-        std::error_code ec;
-        if (!std::filesystem::exists(path, ec)) return;
-        std::ifstream in(path, std::ios::binary);
-        if (!in.is_open()) return;
-        FromJson(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
-    } catch (...) {
+PfIo::LoadStatus Settings::Load(const std::filesystem::path& pluginDir) {
+    const auto path = FilePath(pluginDir);
+    std::string text;
+    switch (PfIo::ReadTextFileChecked(path, text)) {
+        case PfIo::ReadStatus::Missing:    return PfIo::LoadStatus::Missing;
+        case PfIo::ReadStatus::Unreadable: return PfIo::LoadStatus::Unreadable;
+        case PfIo::ReadStatus::Ok:         break;
     }
+    if (FromJson(text)) return PfIo::LoadStatus::Loaded;
+    PfIo::KeepCorruptCopy(path);
+    return PfIo::LoadStatus::Corrupt;
 }
 
-bool Settings::Save(const std::filesystem::path& pluginDir) const {
-    try {
-        if (pluginDir.empty()) return false;
-        std::error_code ec;
-        std::filesystem::create_directories(pluginDir / "config", ec);
-        return FileIO::AtomicWrite(FilePath(pluginDir), ToJson());
-    } catch (...) {
-        return false;
-    }
+bool Settings::Save(const std::filesystem::path& pluginDir, DWORD* error) const {
+    if (pluginDir.empty()) return false;
+    return PfIo::WriteTextFileAtomic(FilePath(pluginDir), ToJson(), error, /*flushData=*/true);
 }
 
 } // namespace GetBackMyZoomConfig

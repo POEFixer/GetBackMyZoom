@@ -1,8 +1,8 @@
-// The original bytes of every change currently applied, written to disk BEFORE
-// the change is made. If POEFixer stops without undoing its changes (crash,
-// killed process), the next session finds the record for the same game process
-// and puts the original bytes back. Records for another process are dropped
-// once that process is gone.
+// The original bytes of every change in ONE game process, written to disk BEFORE the
+// change is made. If POEFixer stops without undoing its changes (crash, killed
+// process), the next session puts the original bytes back, also when it connects to
+// another game process than the one in the record. What cannot be undone in the
+// process it connects to stays in the record.
 #pragma once
 
 #include <cstdint>
@@ -34,7 +34,7 @@ struct Journal {
     std::string ToJson() const;
     static std::optional<Journal> FromJson(const std::string& text);
 
-    // Atomic save (tmp + replace); an empty journal deletes the file.
+    // Atomic; an empty journal deletes the file.
     bool Save(const std::filesystem::path& file) const;
     static std::optional<Journal> Load(const std::filesystem::path& file);
     static void Remove(const std::filesystem::path& file);

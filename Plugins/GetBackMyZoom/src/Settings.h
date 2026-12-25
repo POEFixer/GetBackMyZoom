@@ -1,8 +1,9 @@
 // Plugin settings: which changes the player wants and the light radius value.
-// File: <plugin folder>/config/settings.json (same file and keys as the original
-// plugin, so existing users keep their choices).
+// File: <plugin folder>/config/settings.json with the original plugin's keys, so its
+// users keep their choices: never rename a key.
 #pragma once
 
+#include "common/FileUtil.h"
 #include "patch/PatchDefs.h"
 
 #include <array>
@@ -19,18 +20,18 @@ struct Settings {
     std::array<bool, Gbmz::kPatchCount> want{};
     float lightRadius = kLightDefault;
 
-    // Reads the file; a missing or broken file leaves the defaults. The original
-    // plugin's master "enabled": false (all changes off) is honoured once by
-    // clearing every wish, since the host's Enabled box now does that job.
-    void Load(const std::filesystem::path& pluginDir);
-    // Atomic write (tmp + replace). Returns false on failure.
-    bool Save(const std::filesystem::path& pluginDir) const;
+    // Anything but Loaded leaves the defaults in place. After Unreadable or Corrupt
+    // the caller must hold its writes (PfIo::SaveGuard).
+    PfIo::LoadStatus Load(const std::filesystem::path& pluginDir);
+    // Atomic. `error`: the Windows error code when it returns false.
+    bool Save(const std::filesystem::path& pluginDir, DWORD* error = nullptr) const;
 
     static std::filesystem::path FilePath(const std::filesystem::path& pluginDir) {
         return pluginDir / "config" / "settings.json";
     }
     std::string ToJson() const;
-    void FromJson(const std::string& text);
+    // False, and nothing changed, when `text` is not a JSON object.
+    bool FromJson(const std::string& text);
 };
 
 } // namespace GetBackMyZoomConfig

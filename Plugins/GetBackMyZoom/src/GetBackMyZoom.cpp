@@ -6,10 +6,10 @@
 // October 2026. Licensed under the GNU General Public License v3.0.
 //
 // Texts follow the program language (PluginI18n.h): lang/<code>.json next to the
-// DLL, English compiled in through lang_en.generated.h (python
-// tools/plugin_i18n/gen.py Plugins/GetBackMyZoom after editing lang/en.json). The
-// patcher's worker hands its texts on as keys (patch/LocText.h): they are worded
-// here, as drawn; its log lines and the copied report stay English.
+// DLL, English compiled in; after editing lang/en.json run python
+// tools/plugin_i18n/gen.py Plugins/GetBackMyZoom. The patcher's worker hands its
+// texts on as keys (patch/LocText.h), worded here as they are drawn; the log and the
+// copied report stay English.
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include "lang_en.generated.h"   // once per DLL, after PluginSDK.h
 #include "../../../POEFixer/imgui/IconsFontAwesome6.h"
@@ -24,7 +24,6 @@
 #include <sal.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -33,11 +32,10 @@
 POEFIXER_PLUGIN_INFO(
     "GetBackMyZoom",
     "Get Back My Zoom",
-    "1.1.9",
+    "1.2.0",
     "Omer Faruk ARPA, POEFixer",
     "Restores a much further camera zoom-out, removes Atlas fog, reveals the whole map and enlarges the light radius, safely undone when switched off.")
 
-// The English of a worker text: the compiled-in lang/en.json (constant data, any thread).
 std::string Gbmz::English(const LocText& t) {
     if (t.Empty()) return {};
     for (const auto& e : kPluginLangEn)
@@ -48,7 +46,6 @@ std::string Gbmz::English(const LocText& t) {
 namespace {
 
 namespace I18n = PluginSDK::I18n;
-using Clock = std::chrono::steady_clock;
 using GetBackMyZoomConfig::kLightMax;
 using GetBackMyZoomConfig::kLightMin;
 using Gbmz::PatchState;
@@ -60,7 +57,7 @@ std::string Text(const Gbmz::LocText& t) {
     return Gbmz::FillPlaceholders(I18n::Tr(t.key.c_str()), t.args);
 }
 
-// printf for a TrF argument: Num("%.0f", value). The format is code, never a translation.
+// printf for a TrF argument: Num("%.0f", value).
 std::string Num(_In_z_ _Printf_format_string_ const char* format, ...) {
     char buf[128];
     va_list args;
@@ -100,21 +97,26 @@ ImVec4 SessionColor(SessionState s) {
     }
 }
 
+// The kit's warning amber is too faint for text on a light window.
+ImVec4 ReadableWarning() {
+    const ImVec4 bg = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+    const float luma = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z;
+    return luma > 0.5f ? ImVec4(0.62f, 0.38f, 0.0f, 1.0f) : PluginUi::Colors().Warning;
+}
+
 // Width PluginUi::StatusPill takes for this text (the kit's own padding).
 float StatusPillWidth(const char* text) {
     return ImGui::CalcTextSize(text).x + ImGui::GetStyle().FramePadding.x * 1.5f;
 }
 
-// Puts the next item of width `w` at the right end of the current line, or on
-// a new line when the row is too narrow (never over the item before). The kit's
-// AlignRight only aligns within the current line.
+// Puts the next item of width `w` at the right end of the current line, or on a new
+// line when it does not fit: the kit's AlignRight never wraps.
 void SameLineRightOrWrap(float w) {
     ImGui::SameLine();
     if (ImGui::GetContentRegionAvail().x >= w) PluginUi::AlignRight(w);
     else ImGui::NewLine();
 }
 
-// A status pill in a semantic colour with its explanation on hover.
 void Pill(const char* text, const ImVec4& color, const char* tip = nullptr) {
     PluginUi::StatusPill(text, ImGui::ColorConvertFloat4ToU32(color));
     PluginUi::Tip(tip);
@@ -141,10 +143,8 @@ public:
     void OnEnable(bool /*isGameAttached*/) override {
         if (!HostCompatible()) return;
         BindImGui();
-        m_settings = {};
-        m_settings.Load(DirectoryPath());
+        if (!m_save.Dirty()) LoadSettings();   // a change the last save could not write is kept
         m_loaded = true;
-        m_dirty = false;
         m_patcher.Start(DirectoryPath() / "config" / "restore_journal.json");
         PostRequest();
         ctx()->Log.Info("[GetBackMyZoom] enabled");
@@ -156,21 +156,40 @@ public:
         FlushLog();
         SaveSettings();
         m_statusRevision = ~uint64_t{0};
-        ctx()->Log.Info("[GetBackMyZoom] disabled; every change was undone");
+        if (const size_t left = m_patcher.LeftInGame())
+            ctx()->Log.Warn(("[GetBackMyZoom] disabled; " + std::to_string(left) +
+                             " change(s) could not be undone: restart the game to get the original back").c_str());
+        else
+            ctx()->Log.Info("[GetBackMyZoom] disabled; every change was undone");
     }
 
     void SaveSettings() override {
         if (!m_loaded) return;
-        if (m_settings.Save(DirectoryPath())) m_dirty = false;
+        const std::filesystem::path dir = DirectoryPath();
+        const PfIo::SaveReport report = PfIo::SaveSettingsFile(
+            m_settings, dir, GetBackMyZoomConfig::Settings::FilePath(dir), m_saveGuard, m_save, ::GetTickCount64());
+        if (report.adopted) {
+            ctx()->Log.Info("[GetBackMyZoom] config/settings.json could be read now; its settings are in use");
+            PostRequest();
+        }
+        if (report.corrupt)
+            ctx()->Log.Warn("[GetBackMyZoom] config/settings.json is not valid JSON: kept as settings.json.corrupt");
+        if (report.movedAside)
+            ctx()->Log.Warn("[GetBackMyZoom] config/settings.json still cannot be read: kept as settings.json.unreadable, "
+                            "the settings changed meanwhile are saved in a new file");
+        if (report.writeFailed)
+            ctx()->Log.Warn(("[GetBackMyZoom] config/settings.json could not be written (Windows error " +
+                             std::to_string(report.error) + "); the settings stay in use, the file is tried again").c_str());
     }
 
-    // Runs every frame while enabled, menu shown or not: hands the current game
-    // process to the patcher (three cheap host calls) and forwards its log.
+    // Runs every frame while enabled, menu shown or not; PostRequest costs three cheap
+    // host calls.
     void DrawUI() override {
         if (!m_loaded) return;
         PostRequest();
         FlushLog();
-        if (m_dirty && Clock::now() - m_dirtySince > std::chrono::seconds(1)) SaveSettings();
+        const unsigned long long now = ::GetTickCount64();
+        if (m_saveGuard.RetryDue(now) || (m_saveGuard.MayWrite() && m_save.Due(now, 1000))) SaveSettings();
     }
 
     void DrawSettings() override {
@@ -199,20 +218,33 @@ private:
     Gbmz::PatcherStatus m_status;
     uint64_t            m_statusRevision = ~uint64_t{0};
     bool                m_loaded = false;
-    bool                m_dirty = false;
-    Clock::time_point   m_dirtySince{};
+    PfIo::SaveGuard     m_saveGuard;
+    PfIo::SaveTimer     m_save;
 
     void BindImGui() const {
         if (ctx()->ImGuiContext) ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-        // This DLL has its own copy of ImGui's word-wrap character table, which only
-        // a font atlas build in this module would fill: unfilled, every wrapped text
-        // (hints, tooltips) breaks inside words. Cheap after the first call.
+        // This DLL's own copy of ImGui's word-wrap character table is filled only by a
+        // font atlas build, which happens in POEFixer's copy: unfilled, every wrapped
+        // text breaks inside words. Cheap after the first call.
         ImTextInitClassifiers();
     }
 
+    // A file that cannot be read or parsed leaves every feature off and is kept (SaveGuard).
+    void LoadSettings() {
+        m_settings = {};
+        const PfIo::LoadStatus status = m_settings.Load(DirectoryPath());
+        m_saveGuard.OnLoad(status, ::GetTickCount64());
+        if (status == PfIo::LoadStatus::Corrupt)
+            ctx()->Log.Warn("[GetBackMyZoom] config/settings.json is not valid JSON: kept as settings.json.corrupt; "
+                            "every feature is off, nothing is saved until a setting is changed");
+        else if (status == PfIo::LoadStatus::Unreadable)
+            ctx()->Log.Warn("[GetBackMyZoom] config/settings.json exists but could not be read: every feature is off "
+                            "and the file is not overwritten; it is read again every second");
+    }
+
     void MarkDirty() {
-        if (!m_dirty) m_dirtySince = Clock::now();
-        m_dirty = true;
+        m_save.OnChange(::GetTickCount64());
+        m_saveGuard.OnUserChange();
     }
 
     void PostRequest() {
@@ -237,7 +269,6 @@ private:
         m_statusRevision = rev;
     }
 
-    // --- Game connection ----------------------------------------------------
     void DrawSectionConnection() {
         PluginUi::BeginCard("###connection");
         PluginUi::Heading(ICON_FA_PLUG, I18n::Tr("connection_title"), I18n::Tr("connection_help"));
@@ -262,10 +293,18 @@ private:
         if (PluginUi::SubtleButton(rescanLabel.c_str())) m_patcher.Rescan();
         ImGui::EndDisabled();
         PluginUi::Tip(I18n::Tr("connection_rescan_tip"));
+        if (m_saveGuard.Holding()) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, ReadableWarning());
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(m_saveGuard.Reason() == PfIo::LoadStatus::Corrupt ? I18n::Tr("settings_corrupt")
+                                                                                    : I18n::Tr("settings_unreadable"));
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        }
         PluginUi::EndCard();
     }
 
-    // --- Features ---------------------------------------------------------------
     void DrawFeatureRow(size_t i) {
         const Gbmz::PatchDef& def = Gbmz::Definitions()[i];
         const Gbmz::PatchStatus& st = m_status.patches[i];
@@ -340,8 +379,7 @@ private:
         PluginUi::EndCard();
     }
 
-    // --- Diagnostics (collapsed) ---------------------------------------------
-    // The copied report is a debug dump: English (worker texts through Gbmz::English).
+    // For support, so always English.
     std::string BuildReport() const {
         std::string r = "Get Back My Zoom ";
         r += PluginSDK_GetInfo()->version;
@@ -369,8 +407,7 @@ private:
 
     void DrawSectionDiagnostics() {
         if (PluginUi::BeginDiagnostics(I18n::Tr("diag_tip"))) {
-            // Short columns fit their content; the long byte string takes the rest
-            // and wraps, so no id is cut on a narrow tab.
+            // The byte string takes the rest and wraps, so no id is cut on a narrow tab.
             const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                                           ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_PadOuterX;
             if (ImGui::BeginTable("###patches", 4, flags)) {
