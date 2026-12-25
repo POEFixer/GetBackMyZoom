@@ -63,9 +63,11 @@ and the recent activity, with a button that copies a report for bug reports.
   after writing.
 - The original bytes are saved to `config/restore_journal.json` before the first
   change. If POEFixer stops without undoing its changes, they are undone the
-  next time it connects to the same game process.
+  next time it connects to the game.
 - Everything is undone when you switch a feature off, disable the plugin, detach
   the game or close POEFixer. Closing the game needs nothing undone.
+- A change that could not be undone is not forgotten: the plugin tries again and
+  says so. Restarting the game brings the original back.
 
 ## Known limits
 
