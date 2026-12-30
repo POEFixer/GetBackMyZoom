@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.
+
 ## 1.2.0
 
 - A change that could not be undone in the game is never forgotten: it stays undoable, also after "Scan again", and the plugin says so.
